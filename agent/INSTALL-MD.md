@@ -101,7 +101,9 @@ py -3.12 -c "import sys; print(sys.version)"
   <file>` (PowerShell) or `iz_download <url> <file>` (bash), which
   installzero shows as a progress bar. A block can report its own progress
   with lines `##progress <percent> [label]` or `##progress <done>/<total>
-  [label]`; they are drawn as the bar, not printed. These helpers are
+  [label]`; they are drawn as the bar, not printed. Only a block's last few
+  lines stay on screen while it runs; a failed step's output is printed in
+  full at the end. These helpers are
   installzero's: a block that uses them runs only under installzero.
 
 ## Safety

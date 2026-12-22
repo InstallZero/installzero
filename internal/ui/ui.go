@@ -72,6 +72,9 @@ func New(w io.Writer) *Term {
 // Color reports whether styles are drawn.
 func (t *Term) Color() bool { return t.color }
 
+// Width is the terminal's width in columns (80 when it is not a terminal).
+func (t *Term) Width() int { return t.width() }
+
 // Live reports whether the status line is drawn.
 func (t *Term) Live() bool { return t.live }
 
@@ -189,6 +192,7 @@ func (t *Term) draw() {
 // line at each quarter otherwise.
 type Meter struct {
 	t       *Term
+	n       Noter
 	w       io.Writer
 	label   string
 	total   int64
@@ -197,10 +201,15 @@ type Meter struct {
 	drawn   time.Time
 }
 
+// Noter is an output that shows a line in place (the interactive display).
+type Noter interface{ Note(string) }
+
 // NewMeter is a Meter for total bytes (0 when unknown) on w.
 func NewMeter(w io.Writer, label string, total int64) *Meter {
 	m := &Meter{w: w, label: label, total: total}
-	if t, ok := w.(*Term); ok {
+	if n, ok := w.(Noter); ok {
+		m.n, m.t = n, New(os.Stdout)
+	} else if t, ok := w.(*Term); ok {
 		m.t = t
 	} else if f, ok := w.(*os.File); ok {
 		m.t = New(f)
@@ -212,6 +221,11 @@ func NewMeter(w io.Writer, label string, total int64) *Meter {
 func (m *Meter) Write(p []byte) (int, error) {
 	m.done += int64(len(p))
 	switch {
+	case m.n != nil:
+		if time.Since(m.drawn) > 100*time.Millisecond {
+			m.drawn = time.Now()
+			m.n.Note(m.text())
+		}
 	case m.t != nil && m.t.live:
 		if time.Since(m.drawn) > 100*time.Millisecond {
 			m.drawn = time.Now()
@@ -228,6 +242,10 @@ func (m *Meter) Write(p []byte) (int, error) {
 
 // Done ends the meter.
 func (m *Meter) Done() {
+	if m.n != nil {
+		m.n.Note("")
+		return
+	}
 	if m.t != nil {
 		m.t.setNote("")
 	}

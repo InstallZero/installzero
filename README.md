@@ -24,9 +24,15 @@ installzero install <owner/repo[@ref]>       get the project into ~/<repo>/<repo
 installzero install ... --plan               list the steps for this machine and run nothing
 installzero install ... --model <choice>     the model that fixes what the catalog cannot (asked once)
 installzero install ... --agent <model>      let a model carry out the install.md (judged by each verify)
+installzero install ... --plain              print every line of output instead of the live display
 installzero uninstall <project> [--data]     undo what a recorded install changed
 installzero key set|remove|status <provider> hosted-model API keys, kept in the OS credential store
 ```
+
+In a terminal, the running step is shown with a spinner and its latest
+output; each finished step leaves one line, and the install ends with a
+summary of what was done and what to do next. Output to a file or pipe,
+`--plain`, `INSTALLZERO_PLAIN` or `NO_COLOR` print every line instead.
 
 Machine-wide steps are listed first and need your yes. A step that needs a
 restart of Windows stops the install and offers to continue at the next

@@ -28,6 +28,7 @@ import (
 	"github.com/InstallZero/installzero/internal/state"
 	"github.com/InstallZero/installzero/internal/target/wsl"
 	"github.com/InstallZero/installzero/internal/track"
+	"github.com/InstallZero/installzero/internal/tui"
 	"github.com/InstallZero/installzero/internal/ui"
 )
 
@@ -60,6 +61,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	promptOut := fs.String("prompt-out", "", "with --agent: write the system prompt, first user message and tools as JSON and stop")
 	reportPath := fs.String("report", "", "JSON report of the run, the same for both modes, for comparing them (default: under the state folder's reports)")
 	into := fs.String("into", "", "with owner/repo or a git URL: the folder for its checkout (default ~/<repo>/<repo>)")
+	plain := fs.Bool("plain", false, "print every line of output instead of the interactive display (also when the output is not a terminal, or INSTALLZERO_PLAIN is set)")
 	resumeArgs := append([]string(nil), args...)
 	// Flags may come after the path too.
 	var paths []string
@@ -123,6 +125,8 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var o runner.Options
 	live := &linePrefixer{w: stdout, term: term, prefix: "      | "}
 	var lock string
@@ -298,17 +302,18 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	var fixer *agentinstall.Fixer
 	fixSpec := ""
 	if *agentSpec != "" {
-		if err := ensureKey(ctx, *agentSpec, interactive, in, stdout); err != nil {
+		if err := ensureKey(ctx, *agentSpec, "", interactive, in, stdout); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 	} else {
-		if fixSpec, err = chooseModel(*modelFlag, interactive, in, stdout, term); err != nil {
+		var pasted string
+		if fixSpec, pasted, err = chooseModel(*modelFlag, interactive, in, stdout, term); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
 		if fixSpec != "" {
-			if err := ensureKey(ctx, fixSpec, interactive, in, stdout); err != nil {
+			if err := ensureKey(ctx, fixSpec, pasted, interactive, in, stdout); err != nil {
 				fmt.Fprintf(stdout, "warning: %v; continuing without a model.\n", err)
 				fixSpec = ""
 			}
@@ -405,6 +410,33 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	done, started := 0, time.Now()
+	// The interactive display needs a terminal to draw on and a keyboard to
+	// answer its questions from.
+	var sess *tui.Session
+	useTUI := !*plain && os.Getenv("INSTALLZERO_PLAIN") == "" && term.Live() && interactive
+	idWidth := 0
+	for _, s := range plan.Steps {
+		idWidth = max(idWidth, len(s.ID))
+	}
+	plainOut := stdout
+	startTUI := func() {
+		if !useTUI {
+			return
+		}
+		sess = tui.Start(tui.Options{Name: name, Total: len(plan.Steps), IDWidth: idWidth, Cancel: cancel, In: os.Stdin, Out: os.Stdout})
+		stdout = sess
+		live.w, live.term, live.prefix = sess.Tail(), sess, ""
+	}
+	theme := tui.NewTheme(tui.DarkGuess())
+	stopTUI := func(e tui.Ending) {
+		if sess == nil {
+			return
+		}
+		theme = sess.Stop(e)
+		stdout = plainOut
+		live.w, live.term, live.prefix = stdout, term, "      | "
+		sess = nil
+	}
 	var shown *runner.Step
 	heading := func(s *runner.Step) {
 		shown = s
@@ -415,6 +447,31 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "\n%s %s\n", term.Paint(fmt.Sprintf("Step %d/%d:", s.Number, len(plan.Steps)), ui.Bold, ui.Cyan), term.Paint(s.ID+" - "+s.Title, ui.Bold))
 	}
 	o.Events = func(e runner.Event) {
+		if sess != nil {
+			switch e.Kind {
+			case "step":
+				sess.Step(e.Step.Number, e.Step.ID, e.Step.Title)
+			case "block":
+				blocks++
+				sess.Block(e.Block)
+			case "block-done":
+				live.Done()
+				sess.SetSub(-1, "")
+			case "fix":
+				if !strings.HasPrefix(e.Text, "give-up:") {
+					fixes++
+				}
+				if strings.TrimSpace(strings.TrimPrefix(e.Text, "give-up:")) != "" {
+					sess.Fix(e.Text)
+				}
+			case "result":
+				done++
+				if e.Step != nil {
+					sess.Result(e.Step.ID, e.Step.Title, string(e.Status), e.Text)
+				}
+			}
+			return
+		}
 		switch e.Kind {
 		case "step":
 			heading(e.Step)
@@ -484,8 +541,11 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		defer stopModel()
 		fmt.Fprintf(stdout, "\n%s %s\n", term.Paint("Agent:", ui.Bold, ui.Cyan), session.Label)
 		model.Session, model.MaxTurns, model.Timeout = session, *maxTurns, time.Duration(*agentTimeout)*time.Minute
+		startTUI()
+		model.Trail = stdout
 		agentRes, err = agentinstall.Run(ctx, plan, model)
 		if err != nil {
+			stopTUI(tui.Ending{Outcome: tui.Stopped, Title: "The install of " + name + " stopped", Body: err.Error()})
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -493,12 +553,16 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		rep = runner.Report{Name: name, Dir: o.Dir, Started: started, Finished: time.Now(), OK: agentRes.OK, Steps: agentRes.Steps}
 	case fixer != nil:
 		mode = "fixer"
+		startTUI()
+		model.Trail = stdout
 		fixer.Options, fixer.Plan, fixer.Attempts = model, plan, 3
 		rep = runner.Run(ctx, plan, o)
 		asked += fixer.Asked()
 	default:
+		startTUI()
 		rep = runner.Run(ctx, plan, o)
 	}
+	stopTUI(installEnding(name, rep, ctx.Err()))
 	term.Clear()
 	ir := installReport{
 		Mode: mode, Name: name, Target: tgt, Dir: o.Dir, Machine: o.Machine, Started: started,
@@ -511,10 +575,11 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	case fixer != nil:
 		ir.Model, ir.ModelFixes, ir.FixCommands = fixSpec, fixer.Episodes, fixer.Commands()
 	}
+	report := ""
 	if p, err := writeInstallReport(*reportPath, ir); err != nil {
 		fmt.Fprintf(stdout, "warning: could not write the report: %v\n", err)
 	} else {
-		defer fmt.Fprintf(stdout, "Report: %s\n", p)
+		report = "Report: " + homeShort(p)
 	}
 	if rec != nil && (prev != nil || len(rec.Record.Steps) > 0) {
 		rec.Record.OK = rep.OK
@@ -523,36 +588,50 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "\n%s\n", term.Paint(fmt.Sprintf("Summary (%s)", ui.Elapsed(time.Since(started))), ui.Bold))
+	sum := tui.Summary{Elapsed: time.Since(started)}
 	for _, s := range rep.Steps {
-		fmt.Fprintf(stdout, "  %s %s\n", paintStatus(term, runner.Status(fmt.Sprintf("%-15s", s.Status))), s.ID)
+		sum.Steps = append(sum.Steps, tui.Step{ID: s.ID, Title: s.Title, Status: string(s.Status), Reason: s.Reason})
 	}
+	sum.Stats = runStats(blocks, asked, fixes, fixer, agentRes)
 	if agentRes != nil {
 		printAgentSummary(stdout, term, agentRes)
-		if rep.OK {
-			fmt.Fprintf(stdout, "\n%s Every step's verify passed after the run.\n", term.Paint(name+" is installed.", ui.Green, ui.Bold))
-			if o.Tracker != nil {
-				fmt.Fprintf(stdout, "installzero uninstall %s undoes it.\n", name)
-			}
-			return 0
-		}
+	}
+	failedOutput := func() {
 		for _, s := range rep.Steps {
 			if s.Status == runner.Failed && s.Output != "" {
 				fmt.Fprintf(stdout, "\n%s Its output:\n", term.Paint(fmt.Sprintf("Step %s failed (%s).", s.ID, s.Reason), ui.Red, ui.Bold))
 				printCode(stdout, s.Output, "  ")
 			}
 		}
-		fmt.Fprintf(stdout, "\n%s\n", term.Paint("The agent's install is not complete: the steps above did not pass their verify.", ui.Red, ui.Bold))
-		return 1
 	}
-	if rep.OK {
-		fmt.Fprintf(stdout, "\n%s Progress is in %s.\n", term.Paint(name+" is installed.", ui.Green, ui.Bold), lock)
-		if o.Tracker != nil {
-			fmt.Fprintf(stdout, "installzero uninstall %s undoes it.\n", name)
+	card := func() {
+		if report != "" {
+			sum.Next = append(sum.Next, report)
 		}
-		return 0
+		fmt.Fprintln(stdout)
+		theme.Print(stdout, os.Stdout, sum, term.Width())
 	}
-	if rep.Resume != "" {
+	switch {
+	case rep.OK:
+		sum.Outcome, sum.Headline = tui.Installed, name+" is installed"
+		if agentRes != nil {
+			sum.Detail = "Every step's verify passed after the run."
+		}
+		sum.Next = []string{"Progress is in " + homeShort(lock) + "."}
+		if o.Tracker != nil {
+			sum.Next = append([]string{"installzero uninstall " + name + " undoes it."}, sum.Next...)
+		}
+		card()
+		return 0
+	case agentRes != nil:
+		failedOutput()
+		sum.Outcome, sum.Headline = tui.Stopped, "The agent's install is not complete"
+		sum.Detail = "The steps marked above did not pass their verify."
+		card()
+		return 1
+	case rep.Resume != "":
+		sum.Outcome, sum.Headline = tui.Waiting, name+" is waiting on you"
+		card()
 		confirm := func(q string) bool {
 			fmt.Fprint(stdout, "\n"+q)
 			line, _ := in.ReadString('\n')
@@ -562,14 +641,93 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		return reportResume(ctx, rep, name, lock, resumeArgs, runtime.GOOS == "windows", *yes, confirm,
 			func(f string, a ...any) { fmt.Fprintf(stdout, f, a...) })
 	}
+	failedOutput()
+	sum.Outcome, sum.Headline = tui.Stopped, "The install stopped"
+	sum.Next = []string{"Fix the problem and run installzero install again: steps that are done are detected and skipped.", "Progress is in " + homeShort(lock) + "."}
+	switch {
+	case ctx.Err() != nil:
+		sum.Headline = "The install was stopped"
+		sum.Next[0] = "Run installzero install again to carry on: steps that are done are detected and skipped."
+	case declinedOnly(rep.Steps):
+		sum.Outcome, sum.Headline = tui.Waiting, name+" needs your approval"
+		sum.Next[0] = "Run installzero install again and answer y to run the machine-wide steps (or pass -y)."
+	}
+	card()
+	return 1
+}
+
+// homeShort is p with the home folder written ~.
+func homeShort(p string) string {
+	abs, err := filepath.Abs(p)
+	home, herr := os.UserHomeDir()
+	if err != nil || herr != nil {
+		return p
+	}
+	if rel, err := filepath.Rel(home, abs); err == nil && !strings.HasPrefix(rel, "..") {
+		return filepath.Join("~", rel)
+	}
+	return p
+}
+
+// installEnding is how the install ended, in a notification's few words.
+func installEnding(name string, rep runner.Report, stopped error) tui.Ending {
+	switch {
+	case rep.OK:
+		return tui.Ending{Outcome: tui.Installed, Title: name + " is installed", Body: "Every step is done."}
+	case stopped != nil:
+		return tui.Ending{Outcome: tui.Stopped, Title: "The install of " + name + " was stopped"}
+	case rep.Resume != "":
+		return tui.Ending{Outcome: tui.Waiting, Title: name + " is waiting on you", Body: "A step needs Windows restarted or you signed out and in."}
+	case declinedOnly(rep.Steps):
+		return tui.Ending{Outcome: tui.Waiting, Title: name + " needs your approval", Body: "Run installzero install again and answer y."}
+	}
+	e := tui.Ending{Outcome: tui.Stopped, Title: "The install of " + name + " stopped"}
 	for _, s := range rep.Steps {
-		if s.Status == runner.Failed && s.Output != "" {
-			fmt.Fprintf(stdout, "\n%s Its output:\n", term.Paint(fmt.Sprintf("Step %s failed (%s).", s.ID, s.Reason), ui.Red, ui.Bold))
-			printCode(stdout, s.Output, "  ")
+		if s.Status == runner.Failed || s.Status == runner.Refused {
+			e.Body = fmt.Sprintf("Step %s %s: %s", s.ID, s.Status, s.Reason)
+			break
 		}
 	}
-	fmt.Fprintf(stdout, "\n%s Fix the problem and run installzero install again: steps that are done are detected and skipped. Progress is in %s.\n", term.Paint("The install stopped.", ui.Red, ui.Bold), lock)
-	return 1
+	return e
+}
+
+// declinedOnly reports whether the install stopped only because machine-wide
+// steps were not approved.
+func declinedOnly(steps []runner.StepResult) bool {
+	declined := false
+	for _, s := range steps {
+		switch s.Status {
+		case runner.NotApproved:
+			declined = true
+		case runner.Failed, runner.Refused:
+			return false
+		}
+	}
+	return declined
+}
+
+// runStats is the run's work in a few words for the summary card.
+func runStats(blocks, asked, fixes int, fixer *agentinstall.Fixer, agent *agentinstall.Result) []string {
+	plural := func(n int, one, many string) string {
+		if n == 1 {
+			return "1 " + one
+		}
+		return fmt.Sprintf("%d %s", n, many)
+	}
+	st := []string{plural(blocks, "block run", "blocks run")}
+	if asked > 0 {
+		st = append(st, plural(asked, "question asked", "questions asked"))
+	}
+	if fixes > 0 {
+		st = append(st, plural(fixes, "fix", "fixes"))
+	}
+	if fixer != nil && len(fixer.Episodes) > 0 {
+		st = append(st, plural(len(fixer.Episodes), "model fix episode", "model fix episodes"))
+	}
+	if agent != nil && agent.Run != nil {
+		st = append(st, plural(agent.Run.Steps, "model turn", "model turns"), fmt.Sprintf("%d tokens", agent.Run.PromptTokens+agent.Run.CompletionTokens))
+	}
+	return st
 }
 
 // loadCatalog is the bundled failure catalog, with the project's own entries
@@ -652,6 +810,9 @@ func printCode(w io.Writer, code, indent string) {
 }
 
 func ask(w io.Writer, in *bufio.Reader, q string) bool {
+	if a, ok := w.(interface{ Ask(string) bool }); ok {
+		return a.Ask(q)
+	}
 	fmt.Fprint(w, q)
 	line, _ := in.ReadString('\n')
 	a := strings.ToLower(strings.TrimSpace(line))
@@ -667,12 +828,19 @@ func ask(w io.Writer, in *bufio.Reader, q string) bool {
 type linePrefixer struct {
 	mu      sync.Mutex
 	w       io.Writer
-	term    *ui.Term
+	term    liveTerm
 	prefix  string
 	partial []byte
 	key     string
 	last    string
 	hidden  int
+}
+
+// liveTerm is where a block's progress is shown: the status line, or the
+// interactive display.
+type liveTerm interface {
+	SetSub(percent float64, label string)
+	Paint(s string, styles ...string) string
 }
 
 var (

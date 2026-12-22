@@ -115,7 +115,7 @@ func modelSpec(choice string) (spec string, ok bool) {
 // --model flag, else the choice saved by an earlier run, else asked once
 // when someone is at the keyboard (no model otherwise). The choice is kept
 // for the next runs.
-func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writer, t *ui.Term) (string, error) {
+func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writer, t *ui.Term) (spec, pasted string, err error) {
 	saved := ""
 	if sd, err := state.Dir(); err == nil {
 		saved = filepath.Join(sd, "model-choice.txt")
@@ -132,10 +132,23 @@ func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writ
 		for i, m := range modelChoices {
 			fmt.Fprintf(w, "  %2d  %-10s %s\n", i+1, m.Key, m.Label)
 		}
+		fmt.Fprintln(w, "Or paste an API key: its vendor's model is picked from it.")
 		for choice == "" {
-			fmt.Fprint(w, "Model (a number, a name, provider:model-id or a .gguf) [1]: ")
+			q := "Model (a number, a name, provider:model-id, a .gguf or an API key) [1]: "
+			fmt.Fprint(w, q)
 			line, _ := in.ReadString('\n')
 			a := strings.TrimSpace(line)
+			if provider, vendor := llm.KeyVendor(a); vendor != "" {
+				hideAnswer(w, t, q, a)
+				m, ok := hostedChoice(provider)
+				if !ok {
+					fmt.Fprintf(w, "  That looks like %s key; the hosted models here are Anthropic's, OpenAI's, xAI's and Google's.\n", llm.AVendor(vendor))
+					continue
+				}
+				fmt.Fprintf(w, "  That looks like %s key: %s. It is checked next.\n", llm.AVendor(vendor), m.Label)
+				choice, pasted = m.Key, a
+				break
+			}
 			if n, err := strconv.Atoi(a); err == nil && n >= 1 && n <= len(modelChoices) {
 				a = modelChoices[n-1].Key
 			}
@@ -151,17 +164,41 @@ func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writ
 		fmt.Fprintf(w, "(Remembered for the next runs; --model changes it.)\n")
 	}
 	if choice == "" {
-		return "", nil
+		return "", "", nil
 	}
 	spec, ok := modelSpec(choice)
 	if !ok {
-		return "", fmt.Errorf("--model %s: want none, local, anthropic, openai, xai, google, provider:model-id, a .gguf or a server URL", choice)
+		return "", "", fmt.Errorf("--model %s: want none, local, anthropic, openai, xai, google, provider:model-id, a .gguf or a server URL", choice)
 	}
 	if saved != "" && (flagValue != "" || interactive) {
 		os.MkdirAll(filepath.Dir(saved), 0o755)
 		os.WriteFile(saved, []byte(choice+"\n"), 0o644)
 	}
-	return spec, nil
+	return spec, pasted, nil
+}
+
+// hostedChoice is the model offered for a provider's key.
+func hostedChoice(provider string) (m struct{ Key, Spec, Label string }, ok bool) {
+	for _, c := range modelChoices {
+		if c.Key == provider && llm.IsRemoteSpec(c.Spec) {
+			return c, true
+		}
+	}
+	return m, false
+}
+
+// hideAnswer clears a key the terminal echoed as it was pasted (the prompt
+// and the answer, over as many rows as they took) and writes the prompt
+// again with the key hidden. Without a live terminal the echo stays: the
+// answer was not typed on a screen.
+func hideAnswer(w io.Writer, t *ui.Term, prompt, answer string) {
+	if t == nil || !t.Live() {
+		return
+	}
+	width := max(t.Width(), 1)
+	rows := (len([]rune(prompt+answer)) + width - 1) / width
+	fmt.Fprint(w, strings.Repeat("\x1b[1A\x1b[2K", rows)+"\r")
+	fmt.Fprintln(w, prompt+"(API key, hidden)")
 }
 
 // envFiles are where API keys are looked for after the environment.
@@ -172,11 +209,13 @@ func envFiles() []string {
 	return nil
 }
 
-// ensureKey makes sure a hosted model has a key the provider accepts: from
-// the environment, the OS credential store or InstallZero's .env, else
-// typed (hidden) by someone at the keyboard and saved in the credential
-// store. The key is used from memory; the install's commands never see it.
-func ensureKey(ctx context.Context, spec string, interactive bool, in *bufio.Reader, w io.Writer) error {
+// ensureKey makes sure a hosted model has a key the provider accepts: the
+// key pasted at the model question, else from the environment, the OS
+// credential store or InstallZero's .env, else typed (hidden) by someone at
+// the keyboard and saved in the credential store. A key whose prefix is
+// another vendor's is named as such when the provider turns it down. The
+// key is used from memory; the install's commands never see it.
+func ensureKey(ctx context.Context, spec, pasted string, interactive bool, in *bufio.Reader, w io.Writer) error {
 	if !llm.IsRemoteSpec(spec) {
 		return nil
 	}
@@ -185,7 +224,10 @@ func ensureKey(ctx context.Context, spec string, interactive bool, in *bufio.Rea
 		return nil
 	}
 	key, _ := llm.APIKey(provider, envFiles()...)
-	typed := false
+	typed := pasted != ""
+	if typed {
+		key = pasted
+	}
 	for tries := 0; ; tries++ {
 		if key != "" {
 			err := llm.CheckKey(ctx, provider, key)
@@ -196,7 +238,11 @@ func ensureKey(ctx context.Context, spec string, interactive bool, in *bufio.Rea
 				}
 				return nil
 			}
-			fmt.Fprintf(w, "  %s did not accept the API key (%v).\n", provider, err)
+			if hint := llm.KeyMismatch(provider, key); hint != "" {
+				fmt.Fprintf(w, "  %s did not accept the API key. %s\n", provider, hint)
+			} else {
+				fmt.Fprintf(w, "  %s did not accept the API key (%v).\n", provider, err)
+			}
 		}
 		if !interactive || tries >= 2 {
 			return fmt.Errorf("no %s API key that %s accepts; run %s key set %s", provider, provider, Name, provider)

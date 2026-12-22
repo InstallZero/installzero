@@ -43,7 +43,11 @@ func cmdKey(args []string, stdout, stderr io.Writer) int {
 		}
 		if provider != "hf" {
 			if err := llm.CheckKey(context.Background(), provider, key); err != nil {
-				fmt.Fprintf(stderr, "%s did not accept the key (%v); not saved.\n", provider, err)
+				if hint := llm.KeyMismatch(provider, key); hint != "" {
+					fmt.Fprintf(stderr, "%s did not accept the key; not saved. %s\n", provider, hint)
+				} else {
+					fmt.Fprintf(stderr, "%s did not accept the key (%v); not saved.\n", provider, err)
+				}
 				return 1
 			}
 		}
