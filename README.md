@@ -51,8 +51,12 @@ installzero tag --show installzero.exe
 
 Tagging writes the project into a fixed slot in the executable; any build
 can tag any platform's binary, so a Linux CI runner can tag the Windows one.
-Until InstallZero's binaries are code-signed, Windows SmartScreen asks the
-user to confirm (More info, Run anyway).
+The Windows binaries (v0.1.11 and later) are code-signed by InstallZero LLC,
+and tagging one keeps its signature valid: the project goes into the
+signature instead, so tag the signed release binary with installzero
+v0.1.11 or later. SmartScreen may still ask the user to confirm (More info,
+Run anyway) while the certificate builds reputation. The macOS and Linux
+binaries are not signed.
 
 ## Layout
 
