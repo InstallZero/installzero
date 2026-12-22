@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 )
 
 const (
@@ -26,6 +28,11 @@ var slot = [size]byte{
 
 // Project is the owner/repo[@ref] or URL this copy was tagged with, or "".
 func Project() string {
+	if runtime.GOOS == "windows" {
+		if p := ownTag(); p != "" {
+			return p
+		}
+	}
 	b := slot[len(header):]
 	if i := bytes.IndexByte(b, 0); i >= 0 {
 		b = b[:i]
@@ -33,7 +40,10 @@ func Project() string {
 	return string(b)
 }
 
-// Write copies the executable in to out with project in its slot ("" clears it).
+var ownTag = sync.OnceValue(ownSignedTag)
+
+// Write copies the executable in to out with project in its slot ("" clears
+// it), or in its signature when it is a signed Windows executable.
 func Write(in, out, project string) error {
 	if strings.ContainsRune(project, 0) || len(project) > size-len(header)-1 {
 		return fmt.Errorf("the project must be under %d bytes", size-len(header))
@@ -45,6 +55,13 @@ func Write(in, out, project string) error {
 	at, err := find(data)
 	if err != nil {
 		return fmt.Errorf("%s: %w", in, err)
+	}
+	if dir, off, n, ok := peCerts(bytes.NewReader(data)); ok && n > 0 {
+		signed, err := writeSigned(data, dir, off, n, project)
+		if err != nil {
+			return fmt.Errorf("%s: %w", in, err)
+		}
+		return os.WriteFile(out, signed, 0o755)
 	}
 	body := data[at+len(header) : at+size]
 	clear(body)
@@ -61,6 +78,9 @@ func Read(file string) (string, error) {
 	at, err := find(data)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", file, err)
+	}
+	if p := signedTag(bytes.NewReader(data)); p != "" {
+		return p, nil
 	}
 	b := data[at+len(header) : at+size]
 	if i := bytes.IndexByte(b, 0); i >= 0 {
