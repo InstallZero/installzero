@@ -110,6 +110,9 @@ type Reply struct {
 	Message      Message
 	FinishReason string
 	Usage        *Usage
+	// Model is the model the server says answered (its "model" field):
+	// for a hosted model, the exact version behind the requested name.
+	Model string
 }
 
 // LoopError is a streamed reply stopped because it started repeating
@@ -268,6 +271,7 @@ type chatResponse struct {
 		FinishReason string  `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *Usage `json:"usage"`
+	Model string `json:"model"`
 }
 
 func (c *Client) chat(ctx context.Context, body map[string]any) (*Reply, error) {
@@ -289,7 +293,7 @@ func (c *Client) chat(ctx context.Context, body map[string]any) (*Reply, error) 
 	if len(r.Choices) == 0 {
 		return nil, fmt.Errorf("the model's reply has no choices: %s", truncate(string(data), 300))
 	}
-	return &Reply{Message: r.Choices[0].Message, FinishReason: r.Choices[0].FinishReason, Usage: r.Usage}, nil
+	return &Reply{Message: r.Choices[0].Message, FinishReason: r.Choices[0].FinishReason, Usage: r.Usage, Model: r.Model}, nil
 }
 
 type streamCall struct {
@@ -315,7 +319,7 @@ func (c *Client) chatStream(ctx context.Context, body map[string]any) (*Reply, e
 	var calls []*streamCall
 	byIndex := map[int]*streamCall{}
 	var usage *Usage
-	finish := ""
+	finish, model := "", ""
 	sinceCheck, checks := 0, 0
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
@@ -331,6 +335,7 @@ func (c *Client) chatStream(ctx context.Context, body map[string]any) (*Reply, e
 		var chunk struct {
 			Error   json.RawMessage `json:"error"`
 			Usage   *Usage          `json:"usage"`
+			Model   string          `json:"model"`
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Delta        *struct {
@@ -355,6 +360,9 @@ func (c *Client) chatStream(ctx context.Context, body map[string]any) (*Reply, e
 		}
 		if chunk.Usage != nil {
 			usage = chunk.Usage
+		}
+		if chunk.Model != "" {
+			model = chunk.Model
 		}
 		for _, ch := range chunk.Choices {
 			if ch.FinishReason != "" {
@@ -441,7 +449,7 @@ func (c *Client) chatStream(ctx context.Context, body map[string]any) (*Reply, e
 	for _, call := range calls {
 		msg.ToolCalls = append(msg.ToolCalls, ToolCall{ID: call.id, Type: "function", Function: FunctionCall{Name: call.name, Arguments: Arguments(utf16.Decode(call.args))}})
 	}
-	return &Reply{Message: msg, FinishReason: finish, Usage: usage}, nil
+	return &Reply{Message: msg, FinishReason: finish, Usage: usage, Model: model}, nil
 }
 
 var whitespaceRun = regexp.MustCompile(`\s+`)
@@ -509,6 +517,7 @@ func (c *Client) responses(ctx context.Context, messages []Message, tools []json
 		return nil, transportError(err)
 	}
 	var r struct {
+		Model  string            `json:"model"`
 		Output []json.RawMessage `json:"output"`
 		Usage  struct {
 			InputTokens  int `json:"input_tokens"`
@@ -549,7 +558,7 @@ func (c *Client) responses(ctx context.Context, messages []Message, tools []json
 	}
 	msg.Content = Text(strings.Join(texts, ""))
 	usage := &Usage{PromptTokens: r.Usage.InputTokens, CompletionTokens: r.Usage.OutputTokens}
-	return &Reply{Message: msg, Usage: usage}, nil
+	return &Reply{Message: msg, Usage: usage, Model: r.Model}, nil
 }
 
 // PlainText replaces the Unicode dashes, quotes and spaces models emit with

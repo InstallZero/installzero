@@ -140,6 +140,8 @@ func StartSession(ctx context.Context, o SessionOptions) (s *Session, stop func(
 	s = &Session{
 		Model:        &llm.Client{URL: srv.URL},
 		Label:        fmt.Sprintf("%s (%s)", srv.Model, srv.Backend),
+		ModelFile:    modelPath,
+		Backend:      srv.Backend,
 		Context:      o.Context,
 		Request:      request,
 		LlamaServer:  true,

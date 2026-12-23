@@ -74,7 +74,7 @@ func TestChat(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"reasoning_content":"hm",
 			"tool_calls":[{"id":"a","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\"/opt\"}"}},
 			              {"id":"b","type":"function","function":{"name":"finish","arguments":{"summary":"x"}},"extra_content":{"google":{"thought_signature":"sig"}}}]}}],
-			"usage":{"prompt_tokens":5000,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}`)
+			"usage":{"prompt_tokens":5000,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}},"model":"gemini-4-argon-001"}`)
 	})
 	c := &Client{URL: s.URL}
 	r, err := c.Turn(context.Background(), hello, []json.RawMessage{json.RawMessage(`{"type":"function"}`)}, 0.2, 100, nil, false)
@@ -87,6 +87,9 @@ func TestChat(t *testing.T) {
 	m := r.Message
 	if m.Content != nil || m.ReasoningContent != "hm" || len(m.ToolCalls) != 2 || r.FinishReason != "tool_calls" {
 		t.Fatalf("message: %+v", m)
+	}
+	if r.Model != "gemini-4-argon-001" {
+		t.Errorf("served model %q", r.Model)
 	}
 	if m.ToolCalls[0].Function.Arguments != `{"path":"/opt"}` || m.ToolCalls[1].Function.Arguments != `{"summary":"x"}` {
 		t.Errorf("arguments: %q, %q", m.ToolCalls[0].Function.Arguments, m.ToolCalls[1].Function.Arguments)
@@ -130,7 +133,7 @@ func TestChatErrors(t *testing.T) {
 func TestChatStream(t *testing.T) {
 	s, last, _ := server(t, func(w http.ResponseWriter, _ map[string]any) {
 		sse(w,
-			`{"choices":[{"delta":{"reasoning_content":"Let me "}}]}`,
+			`{"model":"gemma-3-12b-it-Q4_K_M.gguf","choices":[{"delta":{"reasoning_content":"Let me "}}]}`,
 			`{"choices":[{"delta":{"reasoning_content":"look."}}]}`,
 			`{"choices":[{"delta":{"content":"Looking \u2014 now."}}]}`,
 			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_","arguments":"{\"pa"}}]}}]}`,
@@ -147,7 +150,7 @@ func TestChatStream(t *testing.T) {
 		t.Errorf("not streamed: %v", *last)
 	}
 	m := r.Message
-	if m.ContentText() != "Looking \u2014 now." || m.ReasoningContent != "Let me look." || r.FinishReason != "tool_calls" || r.Usage.CompletionTokens != 5 {
+	if m.ContentText() != "Looking \u2014 now." || m.ReasoningContent != "Let me look." || r.FinishReason != "tool_calls" || r.Usage.CompletionTokens != 5 || r.Model != "gemma-3-12b-it-Q4_K_M.gguf" {
 		t.Errorf("reply: %+v %q %+v", m, r.FinishReason, r.Usage)
 	}
 	if len(m.ToolCalls) != 2 || m.ToolCalls[0].ID != "c1" || m.ToolCalls[0].Function.Name != "list_dir" || m.ToolCalls[0].Function.Arguments != `{"path":"/opt"}` || m.ToolCalls[1].Function.Name != "finish" {
@@ -192,7 +195,7 @@ func TestResponses(t *testing.T) {
 		fmt.Fprint(w, `{"output":[{"type":"reasoning","id":"r1","summary":[]},
 			{"type":"message","content":[{"type":"output_text","text":"Done."}]},
 			{"type":"function_call","call_id":"f1","name":"finish","arguments":"{\"summary\":\"ok\"}"}],
-			"usage":{"input_tokens":100,"output_tokens":20}}`)
+			"usage":{"input_tokens":100,"output_tokens":20},"model":"gpt-5.6-sol-2026-11-01"}`)
 	})
 	c := &Client{Llm: &Remote{Provider: "openai", Model: "gpt", URL: s.URL, APIKey: "k"}}
 	prior := Message{Role: "assistant", ResponsesItems: []json.RawMessage{json.RawMessage(`{"type":"reasoning","id":"r0"}`)}}
@@ -209,7 +212,7 @@ func TestResponses(t *testing.T) {
 	if string(in) != `[{"content":"u","role":"user"},{"id":"r0","type":"reasoning"},{"call_id":"f0","output":"out","type":"function_call_output"}]` {
 		t.Errorf("input: %s", in)
 	}
-	if r.Message.ContentText() != "Done." || len(r.Message.ToolCalls) != 1 || r.Message.ToolCalls[0].ID != "f1" || len(r.Message.ResponsesItems) != 3 || r.Usage.PromptTokens != 100 {
+	if r.Message.ContentText() != "Done." || len(r.Message.ToolCalls) != 1 || r.Message.ToolCalls[0].ID != "f1" || len(r.Message.ResponsesItems) != 3 || r.Usage.PromptTokens != 100 || r.Model != "gpt-5.6-sol-2026-11-01" {
 		t.Errorf("reply: %+v", r.Message)
 	}
 }

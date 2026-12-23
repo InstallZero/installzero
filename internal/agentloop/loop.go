@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,9 @@ type Model interface {
 type Session struct {
 	Model Model
 	Label string
+	// ModelFile and Backend are the GGUF a local llama-server runs and
+	// where (cuda, vulkan, cpu); empty for other models.
+	ModelFile, Backend string
 	// Context is the model's context in tokens (32768 when 0).
 	Context int
 	// Request holds settings merged into every request (a GGUF's .iz.json).
@@ -98,21 +102,23 @@ type Options struct {
 
 // Run is a run's record, written to the transcript's result event.
 type Run struct {
-	Steps            int     `json:"steps"`
-	ToolCalls        int     `json:"tool_calls"`
-	InvalidCalls     int     `json:"invalid_calls"`
-	Repeats          int     `json:"repeats"`
-	Blocked          int     `json:"blocked"`
-	LoopsStopped     int     `json:"loops_stopped"`
-	Nudges           int     `json:"nudges"`
-	ServerErrors     int     `json:"server_errors"`
-	PromptTokens     int     `json:"prompt_tokens"`
-	CompletionTokens int     `json:"completion_tokens"`
-	Finished         bool    `json:"finished"`
-	StopReason       string  `json:"stop_reason"`
-	Error            string  `json:"error"`
-	Seconds          float64 `json:"seconds"`
-	LastLongText     string  `json:"last_long_text"`
+	Steps            int `json:"steps"`
+	ToolCalls        int `json:"tool_calls"`
+	InvalidCalls     int `json:"invalid_calls"`
+	Repeats          int `json:"repeats"`
+	Blocked          int `json:"blocked"`
+	LoopsStopped     int `json:"loops_stopped"`
+	Nudges           int `json:"nudges"`
+	ServerErrors     int `json:"server_errors"`
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	// ServedModels are the models the server said answered, in order.
+	ServedModels []string `json:"served_models,omitempty"`
+	Finished     bool     `json:"finished"`
+	StopReason   string   `json:"stop_reason"`
+	Error        string   `json:"error"`
+	Seconds      float64  `json:"seconds"`
+	LastLongText string   `json:"last_long_text"`
 	// Finish holds the finish call's arguments when the model concluded.
 	Finish *Args `json:"Finish"`
 }
@@ -505,6 +511,9 @@ func (l *loop) turns(ctx context.Context) error {
 			return fmt.Errorf("the model failed to produce a usable reply four times in a row; last error: %s", brief(lastErr, 400))
 		}
 		run.Steps++
+		if r.Model != "" && !slices.Contains(run.ServedModels, r.Model) {
+			run.ServedModels = append(run.ServedModels, r.Model)
+		}
 		if r.Usage != nil {
 			run.PromptTokens += r.Usage.PromptTokens
 			run.CompletionTokens += r.Usage.CompletionTokens

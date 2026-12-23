@@ -51,6 +51,12 @@ type ModelChoice struct {
 	Model string    `json:"model,omitempty"` // provider:model-id, local, a .gguf or a URL; empty for none
 	How   string    `json:"how"`             // --model, --agent, asked, remembered from an earlier run, ...
 	Note  string    `json:"note,omitempty"`  // why a chosen model is not used, e.g. its key was turned down
+	// Ran is the model as it started, set only when the run needed it: the
+	// GGUF file, backend and context for a local model, else the model
+	// asked for. Served are the models the server said answered (for a
+	// hosted model, the exact versions behind the name).
+	Ran    string   `json:"ran,omitempty"`
+	Served []string `json:"served,omitempty"`
 }
 
 // StepRecord is one step that installzero ran (not one it found done).

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,6 +321,16 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	// The model this run starts with, kept in the install record and the
 	// report from the start, so a run that stops halfway still says which.
 	sel := track.ModelChoice{At: time.Now(), Mode: "deterministic"}
+	selChanged := func() {}
+	// noteSession records the model as it started: which GGUF a local
+	// model picked for this machine, or the hosted model asked for.
+	noteSession := func(s *agentloop.Session) {
+		sel.Ran = s.Label
+		if s.ModelFile != "" {
+			sel.Ran = fmt.Sprintf("%s (%s, %d-token context)", s.ModelFile, s.Backend, s.Context)
+		}
+		selChanged()
+	}
 	if *agentSpec != "" {
 		sel.Mode, sel.Model, sel.How = "agent", *agentSpec, "--agent"
 		if err := ensureKey(ctx, *agentSpec, "", interactive, in, stdout); err != nil {
@@ -355,6 +366,9 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 			fixer = &agentinstall.Fixer{Connect: func(ctx context.Context) (*agentloop.Session, error) {
 				s, stop, err := startAgentModel(ctx, fixSpec, stdout)
 				stopModel = stop
+				if err == nil {
+					noteSession(s)
+				}
 				return s, err
 			}}
 		}
@@ -429,6 +443,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 				rec.Record.Ports = chosen
 				sel.Run = rec.Record.Runs
 				rec.Record.Models = append(rec.Record.Models, sel)
+				selChanged = func() { rec.Record.Models[len(rec.Record.Models)-1] = sel }
 				if fetched != "" && tgt == "local" {
 					rec.Record.Checkout, rec.Record.Home = fetched, fetchedHome
 				}
@@ -576,6 +591,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		defer stopModel()
+		noteSession(session)
 		fmt.Fprintf(stdout, "\n%s %s\n", term.Paint("Agent:", ui.Bold, ui.Cyan), session.Label)
 		model.Session, model.MaxTurns, model.Timeout = session, *maxTurns, time.Duration(*agentTimeout)*time.Minute
 		startTUI()
@@ -600,6 +616,26 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	}
 	stopTUI(installEnding(name, rep, ctx.Err()))
 	term.Clear()
+	var runs []*agentloop.Run
+	if agentRes != nil {
+		runs = append(runs, agentRes.Run)
+	}
+	if fixer != nil {
+		for _, e := range fixer.Episodes {
+			runs = append(runs, e.Run)
+		}
+	}
+	for _, r := range runs {
+		if r == nil {
+			continue
+		}
+		for _, m := range r.ServedModels {
+			if !slices.Contains(sel.Served, m) {
+				sel.Served = append(sel.Served, m)
+			}
+		}
+	}
+	selChanged()
 	ir := installReport{
 		Mode: mode, Name: name, Target: tgt, Dir: o.Dir, Machine: o.Machine, Started: started,
 		Seconds: time.Since(started).Seconds(), OK: rep.OK, Steps: rep.Steps,
