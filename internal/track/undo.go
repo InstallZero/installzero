@@ -2,6 +2,8 @@ package track
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -75,6 +77,7 @@ func Undo(r *Record, o UndoOptions) []Action {
 	} else {
 		acts = append(acts, undoUnix(by, o)...)
 	}
+	acts = append(acts, undoProject(r)...)
 	// What stays, said rather than done (Code "").
 	if cs := by["upgraded"]; len(cs) > 0 {
 		var items []string
@@ -86,6 +89,74 @@ func Undo(r *Record, o UndoOptions) []Action {
 	if n := len(by["by-package"]); n > 0 {
 		acts = append(acts, Action{Title: fmt.Sprintf("%d system file%s that package scripts created or changed are left to the package manager", n, map[bool]string{true: "s", false: ""}[n != 1])})
 	}
+	return acts
+}
+
+// undoProject removes the checkout installzero install fetched, unless it
+// holds work that is not pushed, then offers what the project keeps beside
+// it in its home folder as data, and removes the home folder once empty.
+func undoProject(r *Record) []Action {
+	if r.Checkout == "" || Protected(r.Checkout) {
+		return nil
+	}
+	win := r.OS == "windows"
+	var acts []Action
+	if win {
+		acts = append(acts, Action{Title: "remove the project's folder (installzero install fetched it; kept if it has work that is not pushed)", Items: []string{r.Checkout}, Shell: "powershell", Code: fmt.Sprintf(`$d = %s
+if (-not (Test-Path -LiteralPath $d)) { exit 0 }
+if ((Test-Path -LiteralPath (Join-Path $d '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    $local = @(git -C $d status --porcelain -- . ':(exclude).installzero' 2>$null) + @(git -C $d log --branches --not --remotes --oneline 2>$null)
+    if ($local) {
+        Write-Output "kept: $d has changes that are not pushed:"
+        $local | Select-Object -First 10 | ForEach-Object { Write-Output "  $_" }
+        Write-Output 'Push or move them (or delete the folder yourself), then run installzero uninstall again.'
+        exit 1
+    }
+}
+Remove-Item -LiteralPath $d -Recurse -Force
+`, psq(r.Checkout))})
+	} else {
+		acts = append(acts, Action{Title: "remove the project's folder (installzero install fetched it; kept if it has work that is not pushed)", Items: []string{r.Checkout}, Shell: "bash", Code: fmt.Sprintf(`d=%s
+[ -e "$d" ] || exit 0
+if [ -d "$d/.git" ] && command -v git >/dev/null 2>&1; then
+  local=$( { git -C "$d" status --porcelain -- . ':(exclude).installzero'; git -C "$d" log --branches --not --remotes --oneline; } 2>/dev/null)
+  if [ -n "$local" ]; then
+    echo "kept: $d has changes that are not pushed:"
+    echo "$local" | head -n 10 | sed 's/^/  /'
+    echo 'Push or move them (or delete the folder yourself), then run installzero uninstall again.'
+    exit 1
+  fi
+fi
+rm -rf -- "$d"
+`, target.Quote(r.Checkout))})
+	}
+	if r.Home == "" || Protected(r.Home) {
+		return acts
+	}
+	var items []string
+	if r.Target == "local" {
+		ents, _ := os.ReadDir(r.Home)
+		for _, e := range ents {
+			if p := filepath.Join(r.Home, e.Name()); !strings.EqualFold(p, filepath.Clean(r.Checkout)) {
+				items = append(items, p)
+			}
+		}
+	}
+	if win {
+		if len(items) > 0 {
+			acts = append(acts, Action{Title: "delete what the project keeps beside its folder", Items: items, Shell: "powershell", Data: true, Code: fmt.Sprintf(
+				"Get-ChildItem -LiteralPath %s -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne %s } | Remove-Item -Recurse -Force\n", psq(r.Home), psq(filepath.Clean(r.Checkout)))})
+		}
+		acts = append(acts, Action{Title: "remove the folder that held the project, once empty", Items: []string{r.Home}, Shell: "powershell", Code: fmt.Sprintf(
+			"$h = %s\nif ((Test-Path -LiteralPath $h) -and -not (Get-ChildItem -LiteralPath $h -Force)) { Remove-Item -LiteralPath $h }\n", psq(r.Home))})
+		return acts
+	}
+	if len(items) > 0 {
+		acts = append(acts, Action{Title: "delete what the project keeps beside its folder", Items: items, Shell: "bash", Data: true, Code: fmt.Sprintf(
+			"find %s -mindepth 1 -maxdepth 1 ! -path %s -exec rm -rf -- {} +\n", target.Quote(r.Home), target.Quote(strings.TrimRight(r.Checkout, "/")))})
+	}
+	acts = append(acts, Action{Title: "remove the folder that held the project, once empty", Items: []string{r.Home}, Shell: "bash", Code: fmt.Sprintf(
+		"rmdir -- %s 2>/dev/null || true\n", target.Quote(r.Home))})
 	return acts
 }
 
@@ -301,6 +372,13 @@ func undoWindows(by map[string][]Change, o UndoOptions) []Action {
 		b.WriteString("if ($failed) { exit 1 }\nexit 0\n")
 		acts = append(acts, Action{Title: "uninstall programs the install added (an uninstaller may open a window)", Items: items, Shell: "powershell", Code: b.String()})
 	}
+	if cs := by["appx"]; len(cs) > 0 && !o.KeepPackages {
+		var b strings.Builder
+		for _, c := range cs {
+			fmt.Fprintf(&b, "Get-AppxPackage -Name %s | Remove-AppxPackage\n", psq(c.Key))
+		}
+		acts = append(acts, Action{Title: "remove Store apps the install added", Items: keys(cs), Shell: "powershell", Code: b.String()})
+	}
 	if cs := by["service"]; len(cs) > 0 {
 		var b strings.Builder
 		for _, c := range cs {
@@ -352,6 +430,30 @@ func undoWindows(by map[string][]Change, o UndoOptions) []Action {
 			fmt.Fprintf(&b, "cmd /c \"docker volume rm %s >nul 2>&1\"\n", c.Key)
 		}
 		acts = append(acts, Action{Title: "delete Docker volumes", Items: keys(cs), Shell: "powershell", Code: b.String(), Data: true})
+	}
+	if cs := by["wsl"]; len(cs) > 0 {
+		// After the programs: Docker Desktop's uninstaller removes its own.
+		var b strings.Builder
+		b.WriteString("$have = @(Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss' -ErrorAction SilentlyContinue | ForEach-Object { (Get-ItemProperty $_.PSPath).DistributionName })\n")
+		for _, c := range cs {
+			fmt.Fprintf(&b, "if ($have -contains %s) { wsl.exe --unregister %s }\n", psq(c.Key), psq(c.Key))
+		}
+		acts = append(acts, Action{Title: "delete WSL distros the install added, with everything in them", Items: keys(cs), Shell: "powershell", Code: b.String(), Data: true})
+	}
+	if cs := by["feature"]; len(cs) > 0 && !o.KeepPackages {
+		var list []string
+		for _, c := range cs {
+			list = append(list, psq(c.Key))
+		}
+		// Turning a feature off needs an administrator; the install turned
+		// it on through the same prompt.
+		code := fmt.Sprintf(`$names = @(%s)
+$cmd = "Disable-WindowsOptionalFeature -Online -NoRestart -FeatureName $(($names | ForEach-Object { "'$_'" }) -join ',') | Out-Null"
+$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', $cmd
+if ($p.ExitCode -ne 0) { Write-Output "Disable-WindowsOptionalFeature exited $($p.ExitCode)"; exit 1 }
+Write-Output 'Restart Windows to finish turning these off.'
+`, strings.Join(list, ", "))
+		acts = append(acts, Action{Title: "turn off Windows features the install turned on (asks for administrator; restart Windows after)", Items: keys(cs), Shell: "powershell", Code: code})
 	}
 	return acts
 }

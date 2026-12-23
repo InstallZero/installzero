@@ -16,8 +16,9 @@ import (
 // changed; Info is its hash after the install, Backup the archive holding
 // the original), enabled and running (systemd units), user, group,
 // container, image, network, volume (data), program (Windows; Info is
-// "name|uninstall command"), path-machine, path-user, env-machine,
-// env-user, service, task.
+// "name|uninstall command"), appx (a Store app; Info is its full name),
+// feature (a Windows optional feature turned on), wsl (a WSL distro; data),
+// path-machine, path-user, env-machine, env-user, service, task.
 type Change struct {
 	Kind   string `json:"kind"`
 	Key    string `json:"key"`
@@ -26,7 +27,7 @@ type Change struct {
 }
 
 // Data reports whether undoing the change deletes data the user may want.
-func (c Change) Data() bool { return c.Kind == "data" || c.Kind == "volume" }
+func (c Change) Data() bool { return c.Kind == "data" || c.Kind == "volume" || c.Kind == "wsl" }
 
 // Files under /etc whose contents are not restored from the backup: the
 // account databases (users and groups are deleted by name instead, so
@@ -49,6 +50,9 @@ var ignoredPrefixes = []string{
 var dataPrefixes = []string{"/var/lib/", "/var/log/", "/var/cache/", "/root/.cache/", "/root/.local/share/", "/root/.config/"}
 
 func isData(p string, windowsDataRoots []string) bool {
+	if shortcut(p) {
+		return false
+	}
 	for _, d := range dataPrefixes {
 		if strings.HasPrefix(p, d) {
 			return true
@@ -65,6 +69,15 @@ func isData(p string, windowsDataRoots []string) bool {
 		}
 	}
 	return false
+}
+
+// shortcut reports whether p is a per-user program (%LOCALAPPDATA%\Programs),
+// a Start menu or Startup entry (Windows) or a menu or autostart entry
+// (Linux): part of a program, though it sits among a user's data folders.
+func shortcut(p string) bool {
+	lp := strings.ToLower(p)
+	return strings.Contains(lp, `\microsoft\windows\start menu\`) || strings.Contains(lp, `\appdata\local\programs\`) ||
+		strings.Contains(lp, "/.local/share/applications/") || strings.Contains(lp, "/.config/autostart/")
 }
 
 // systemPath is where packages keep their files (not /usr/local, /opt or
@@ -214,7 +227,7 @@ func Diff(before, after Snapshot, c Context) []Change {
 		}
 	}
 	for _, cat := range []string{"enabled", "running", "user", "group", "container", "image", "network", "volume",
-		"program", "path-machine", "path-user", "env-machine", "env-user", "service", "task"} {
+		"program", "appx", "feature", "wsl", "path-machine", "path-user", "env-machine", "env-user", "service", "task"} {
 		for _, k := range newKeys(before[cat], after[cat]) {
 			if cat == "running" && !newUnit[k] {
 				continue

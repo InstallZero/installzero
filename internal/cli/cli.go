@@ -71,6 +71,7 @@ const commandList = `
   compare <report.json>...                install runs side by side (step runner against agent)
   key set|remove|status <provider>        hosted-model API keys, kept in the OS credential store
   uninstall [project] [--data]            undo everything a recorded install changed
+  uninstall --all [--self]                every recorded install, then InstallZero itself
   version                                 print this build's version
 
 add takes --list to show phases and install nothing. remove takes --data to

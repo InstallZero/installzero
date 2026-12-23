@@ -82,6 +82,8 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	if len(paths) == 1 {
 		path = paths[0]
 	}
+	// What installzero install fetched this run, for the install record.
+	var fetched, fetchedHome string
 	if path == "" {
 		path = "install.md"
 	}
@@ -95,10 +97,24 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 		}
+		if abs, err := filepath.Abs(dest); err == nil {
+			dest = abs
+		}
+		_, destErr := os.Stat(dest)
+		_, homeErr := os.Stat(filepath.Dir(dest))
 		md, err := checkout(context.Background(), r, dest, stdout)
 		if err != nil {
+			if os.IsNotExist(homeErr) {
+				os.Remove(filepath.Dir(dest)) // only when empty
+			}
 			fmt.Fprintln(stderr, err)
 			return 1
+		}
+		if os.IsNotExist(destErr) {
+			fetched = dest
+			if *into == "" && os.IsNotExist(homeErr) {
+				fetchedHome = filepath.Dir(dest)
+			}
 		}
 		for i, a := range resumeArgs {
 			if a == paths[0] {
@@ -401,6 +417,10 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 					rec.Record.Lock = lock
 				}
 				rec.Record.Ports = chosen
+				if fetched != "" && tgt == "local" {
+					rec.Record.Checkout, rec.Record.Home = fetched, fetchedHome
+					err = rec.Store.Save(rec.Record)
+				}
 				o.Tracker = stepTracker{rec}
 			}
 		}

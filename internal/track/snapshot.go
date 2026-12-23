@@ -1,9 +1,9 @@
 // Package track records what an install changed on a machine, so that
 // installzero uninstall can undo exactly that. Before and after each step
 // it takes a read-only snapshot (packages, files in the places installs
-// write to, services, users, Docker objects; on Windows also programs,
-// PATH, environment variables and scheduled tasks) and keeps the
-// difference.
+// write to, shortcuts, services, users, Docker objects; on Windows also
+// programs, Store apps, Windows features, WSL distros, PATH, environment
+// variables and scheduled tasks) and keeps the difference.
 package track
 
 import (
@@ -50,7 +50,7 @@ done
 find /etc -xdev -type f -size -4M -print0 2>/dev/null | xargs -0 md5sum 2>/dev/null | sed -E 's/^([0-9a-f]{32})  (.*)$/sum\t\2\t\1/'
 for h in /root /home/*; do
   [ -d "$h" ] || continue
-  for d in "$h" "$h/.config" "$h/.local/share" "$h/.local/bin" "$h/.cache"; do
+  for d in "$h" "$h/.config" "$h/.local/share" "$h/.local/bin" "$h/.cache" "$h/.local/share/applications" "$h/.config/autostart"; do
     [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 1 2>/dev/null | sed 's/^/top\t/'
   done
 done
@@ -91,8 +91,18 @@ foreach ($s in 'Machine', 'User') {
 }
 Get-Service | ForEach-Object { $o.Add("service` + "`t" + `$($_.Name)` + "`t" + `$($_.DisplayName)") }
 Get-ScheduledTask | ForEach-Object { $o.Add("task` + "`t" + `$($_.TaskPath)$($_.TaskName)") }
-foreach ($t in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, "$env:LOCALAPPDATA\Programs", $env:LOCALAPPDATA, $env:APPDATA, $env:USERPROFILE) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
+$shortcuts = 'Programs', 'CommonPrograms', 'Startup', 'CommonStartup', 'Desktop', 'CommonDesktopDirectory' | ForEach-Object { [Environment]::GetFolderPath($_) }
+foreach ($t in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, "$env:LOCALAPPDATA\Programs", $env:LOCALAPPDATA, $env:APPDATA, $env:USERPROFILE) + $shortcuts | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
     Get-ChildItem -LiteralPath $t -Force | ForEach-Object { $o.Add("top` + "`t" + `$($_.FullName)") }
+}
+# Selection 1: turned on, including turned on and waiting for a restart.
+Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Notifications\OptionalFeatures' | ForEach-Object {
+    if ((Get-ItemProperty $_.PSPath).Selection -eq 1) { $o.Add("feature` + "`t" + `$($_.PSChildName)") }
+}
+Get-AppxPackage | Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' } | ForEach-Object { $o.Add("appx` + "`t" + `$($_.Name)` + "`t" + `$($_.PackageFullName)") }
+Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' | ForEach-Object {
+    $n = (Get-ItemProperty $_.PSPath).DistributionName
+    if ($n) { $o.Add("wsl` + "`t" + `$n") }
 }
 $skip = '.git', 'node_modules', '__pycache__', '.venv', 'venv', 'site-packages'
 function Walk([string]$p) {

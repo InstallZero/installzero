@@ -26,8 +26,24 @@ installzero install ... --model <choice>     the model that fixes what the catal
 installzero install ... --agent <model>      let a model carry out the install.md (judged by each verify)
 installzero install ... --plain              print every line of output instead of the live display
 installzero uninstall <project> [--data]     undo what a recorded install changed
+installzero uninstall --all [--self]         every recorded install, then (--self) InstallZero itself
 installzero key set|remove|status <provider> hosted-model API keys, kept in the OS credential store
 ```
+
+`installzero install` records what each step changes: programs and Store
+apps, Windows features, WSL distros, services, scheduled tasks, PATH and
+environment variables, shortcuts, new files and folders, Docker objects,
+and on Linux packages, systemd units, users and files under /etc. The
+uninstall runs the install.md's own uninstall blocks, then undoes those
+changes, and removes the project's folder when installzero install fetched
+it (kept, and the uninstall unfinished, if it holds work that is not
+pushed). Data the install created (app data, databases, Docker volumes, WSL
+distros, what the project keeps beside its folder) is deleted only when you
+agree or pass `--data`; `--plan` shows everything first. `--self` then
+removes InstallZero's folder (records, reports, downloaded models), the API
+keys it saved and its sign-in entries; it refuses with `-y` while installs
+are still recorded. Installs made before tracking or with `--no-track`
+cannot be undone this way.
 
 In a terminal, the running step is shown with a spinner and its latest
 output; each finished step leaves one line, and the install ends with a

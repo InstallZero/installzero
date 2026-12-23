@@ -18,18 +18,24 @@ import (
 	"github.com/InstallZero/installzero/internal/track"
 )
 
+type uninstallOptions struct {
+	planOnly, yes, data, keepPkgs bool
+}
+
 func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 	fs := newFlag("uninstall", stderr)
 	fs.Usage = func() {
-		printUsage(stderr, "uninstall [project] [--wsl <distro>] [--dir <folder>] [--plan] [-y] [--data] [--keep-packages]")
+		printUsage(stderr, "uninstall [project | --all] [--wsl <distro>] [--dir <folder>] [--self] [--plan] [-y] [--data] [--keep-packages]")
 		fs.PrintDefaults()
 	}
 	distro := fs.String("wsl", "", "the install in this WSL distro")
 	dir := fs.String("dir", "", "the install in this folder")
+	allFlag := fs.Bool("all", false, "every recorded install (with --wsl or --dir, every one there)")
+	self := fs.Bool("self", false, "then remove InstallZero itself: its folder (records, reports, downloaded models), saved API keys and sign-in entries")
 	planOnly := fs.Bool("plan", false, "show what would be undone, and change nothing")
 	yes := fs.Bool("y", false, "do not ask (data is still kept unless --data)")
-	data := fs.Bool("data", false, "also delete the data the install created (databases, logs, caches, Docker volumes)")
-	keepPkgs := fs.Bool("keep-packages", false, "leave the packages and programs the install added")
+	data := fs.Bool("data", false, "also delete the data the install created (databases, logs, caches, Docker volumes, WSL distros, what the project keeps beside its folder)")
+	keepPkgs := fs.Bool("keep-packages", false, "leave the packages, programs and Windows features the install added")
 	var names []string
 	for {
 		if err := fs.Parse(args); err != nil {
@@ -40,10 +46,12 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 		}
 		names, args = append(names, fs.Arg(0)), fs.Args()[1:]
 	}
-	if len(names) > 1 {
+	if len(names) > 1 || (*allFlag && len(names) > 0) {
 		fs.Usage()
 		return 2
 	}
+	o := uninstallOptions{planOnly: *planOnly, yes: *yes, data: *data, keepPkgs: *keepPkgs}
+	in := bufio.NewReader(stdin)
 	sd, err := state.Dir()
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -67,6 +75,32 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		picked = append(picked, r)
+	}
+	if *allFlag || (*self && len(names) == 0 && *distro == "" && *dir == "") {
+		code := 0
+		if !*allFlag {
+			picked = nil
+		}
+		for i, r := range picked {
+			if i > 0 {
+				fmt.Fprintln(stdout)
+			}
+			if c := uninstallRecord(store, r, o, in, stdout, stderr); c != 0 {
+				code = c
+			}
+		}
+		if *self {
+			if len(picked) > 0 {
+				fmt.Fprintln(stdout)
+			}
+			if c := uninstallSelf(sd, store, o, in, stdout, stderr); c != 0 {
+				code = c
+			}
+		} else if len(picked) == 0 {
+			fmt.Fprintln(stderr, "no installs recorded.")
+			return 1
+		}
+		return code
 	}
 	// Run at a project's folder with nothing else said: that project.
 	if len(picked) > 1 && len(names) == 0 && *distro == "" && *dir == "" {
@@ -95,12 +129,23 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 		printRecords(stderr, picked)
 		return 1
 	}
-	rec := picked[0]
-	acts := track.Undo(rec, track.UndoOptions{KeepPackages: *keepPkgs})
+	code := uninstallRecord(store, picked[0], o, in, stdout, stderr)
+	if *self {
+		fmt.Fprintln(stdout)
+		if c := uninstallSelf(sd, store, o, in, stdout, stderr); c != 0 {
+			code = c
+		}
+	}
+	return code
+}
+
+// uninstallRecord shows and, when agreed, runs the uninstall of one install.
+func uninstallRecord(store track.Store, rec *track.Record, o uninstallOptions, in *bufio.Reader, stdout, stderr io.Writer) int {
+	acts := track.Undo(rec, track.UndoOptions{KeepPackages: o.keepPkgs})
 	fmt.Fprintf(stdout, "%s on %s, in %s (installed %s, %d run%s)\n", rec.Name, rec.Target, rec.Dir, rec.Created.Format("2006-01-02 15:04"), rec.Runs, map[bool]string{true: "s", false: ""}[rec.Runs != 1])
 	if len(acts) == 0 {
 		fmt.Fprintln(stdout, "The install changed nothing that installzero recorded; forgetting it.")
-		if !*planOnly {
+		if !o.planOnly {
 			store.Retire(rec)
 		}
 		return 0
@@ -119,7 +164,7 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 		printAction(stdout, a)
 	}
 	if len(dataActs) > 0 {
-		fmt.Fprintf(stdout, "\nData (kept unless you agree%s):\n", map[bool]string{true: "; --data given", false: ""}[*data])
+		fmt.Fprintf(stdout, "\nData (kept unless you agree%s):\n", map[bool]string{true: "; --data given", false: ""}[o.data])
 		for _, a := range dataActs {
 			printAction(stdout, a)
 		}
@@ -130,15 +175,14 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 			printAction(stdout, a)
 		}
 	}
-	if *planOnly {
+	if o.planOnly {
 		return 0
 	}
-	in := bufio.NewReader(stdin)
-	if !*yes && !ask(stdout, in, fmt.Sprintf("\nUninstall %s? [y/N] ", rec.Name)) {
+	if !o.yes && !ask(stdout, in, fmt.Sprintf("\nUninstall %s? [y/N] ", rec.Name)) {
 		fmt.Fprintln(stdout, "Nothing changed.")
 		return 1
 	}
-	withData := *data || (len(dataActs) > 0 && !*yes && ask(stdout, in, "Also delete the data listed above? [y/N] "))
+	withData := o.data || (len(dataActs) > 0 && !o.yes && ask(stdout, in, "Also delete the data listed above? [y/N] "))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -147,6 +191,7 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 		e = runner.Unix{Runner: wsl.New(d).Runner}
 	} else {
 		e = runner.Local{}
+		leaveFolders(rec.Dir, rec.Checkout, rec.Home)
 	}
 	failed := 0
 	for _, a := range acts {
