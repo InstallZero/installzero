@@ -37,6 +37,20 @@ type Record struct {
 	Backups  []string       `json:"backups,omitempty"` // archives of /etc on the target, one per run with a machine-wide step
 	Ports    map[string]int `json:"ports,omitempty"`   // the declared ports, as chosen
 	OK       bool           `json:"ok,omitempty"`      // the last run finished every step
+	// Models is the model chosen at the start of each run, oldest first.
+	Models []ModelChoice `json:"models,omitempty"`
+}
+
+// ModelChoice is the model a run of installzero install started with: the
+// one that fixes what the catalog cannot (fixer), carries out the install
+// (agent), or none.
+type ModelChoice struct {
+	Run   int       `json:"run"`
+	At    time.Time `json:"at"`
+	Mode  string    `json:"mode"`            // deterministic, fixer or agent
+	Model string    `json:"model,omitempty"` // provider:model-id, local, a .gguf or a URL; empty for none
+	How   string    `json:"how"`             // --model, --agent, asked, remembered from an earlier run, ...
+	Note  string    `json:"note,omitempty"`  // why a chosen model is not used, e.g. its key was turned down
 }
 
 // StepRecord is one step that installzero ran (not one it found done).

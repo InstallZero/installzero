@@ -20,6 +20,7 @@ import (
 	"github.com/InstallZero/installzero/internal/policy"
 	"github.com/InstallZero/installzero/internal/runner"
 	"github.com/InstallZero/installzero/internal/state"
+	"github.com/InstallZero/installzero/internal/track"
 	"github.com/InstallZero/installzero/internal/ui"
 )
 
@@ -28,16 +29,20 @@ import (
 type installReport struct {
 	// Mode: deterministic (no model), fixer (a model fixes what the catalog
 	// cannot) or agent (a model carries out the whole install).
-	Mode    string              `json:"mode"`
-	Model   string              `json:"model,omitempty"`
-	Name    string              `json:"name"`
-	Target  string              `json:"target"`
-	Dir     string              `json:"dir"`
-	Machine installmd.Machine   `json:"machine"`
-	Started time.Time           `json:"started"`
-	Seconds float64             `json:"seconds"`
-	OK      bool                `json:"ok"`
-	Steps   []runner.StepResult `json:"steps"`
+	Mode  string `json:"mode"`
+	Model string `json:"model,omitempty"`
+	// Selected is the model chosen at the start of the run, and how; the
+	// report is first written then, with InProgress set until the run ends.
+	Selected   *track.ModelChoice  `json:"selected_model,omitempty"`
+	InProgress bool                `json:"in_progress,omitempty"`
+	Name       string              `json:"name"`
+	Target     string              `json:"target"`
+	Dir        string              `json:"dir"`
+	Machine    installmd.Machine   `json:"machine"`
+	Started    time.Time           `json:"started"`
+	Seconds    float64             `json:"seconds"`
+	OK         bool                `json:"ok"`
+	Steps      []runner.StepResult `json:"steps"`
 	// Blocks counts the blocks and agent commands run (detect, install,
 	// verify, run_change); Fixes the fixes the step runner applied.
 	Blocks          int                  `json:"blocks"`
@@ -114,19 +119,20 @@ func modelSpec(choice string) (spec string, ok bool) {
 // chooseModel is the model that fixes failures the catalog cannot: the
 // --model flag, else the choice saved by an earlier run, else asked once
 // when someone is at the keyboard (no model otherwise). The choice is kept
-// for the next runs.
-func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writer, t *ui.Term) (spec, pasted string, err error) {
+// for the next runs. how says which of those it was.
+func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writer, t *ui.Term) (spec, pasted, how string, err error) {
 	saved := ""
 	if sd, err := state.Dir(); err == nil {
 		saved = filepath.Join(sd, "model-choice.txt")
 	}
-	choice := flagValue
+	choice, how := flagValue, "--model"
 	if choice == "" && saved != "" {
 		if b, err := os.ReadFile(saved); err == nil {
-			choice = strings.TrimSpace(string(b))
+			choice, how = strings.TrimSpace(string(b)), "remembered from an earlier run"
 		}
 	}
 	if choice == "" && interactive {
+		how = "asked"
 		fmt.Fprintf(w, "\n%s\n", t.Paint("When a step fails and the failure catalog has no fix, a model can investigate and fix it.", ui.Bold))
 		fmt.Fprintln(w, "It reads logs, files and system state, and runs fixes under the same rules as the install: machine-wide changes need your yes.")
 		for i, m := range modelChoices {
@@ -146,7 +152,7 @@ func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writ
 					continue
 				}
 				fmt.Fprintf(w, "  That looks like %s key: %s. It is checked next.\n", llm.AVendor(vendor), m.Label)
-				choice, pasted = m.Key, a
+				choice, pasted, how = m.Key, a, "picked from the pasted API key"
 				break
 			}
 			if n, err := strconv.Atoi(a); err == nil && n >= 1 && n <= len(modelChoices) {
@@ -164,17 +170,17 @@ func chooseModel(flagValue string, interactive bool, in *bufio.Reader, w io.Writ
 		fmt.Fprintf(w, "(Remembered for the next runs; --model changes it.)\n")
 	}
 	if choice == "" {
-		return "", "", nil
+		return "", "", "not asked: no one at the keyboard and none remembered", nil
 	}
 	spec, ok := modelSpec(choice)
 	if !ok {
-		return "", "", fmt.Errorf("--model %s: want none, local, anthropic, openai, xai, google, provider:model-id, a .gguf or a server URL", choice)
+		return "", "", "", fmt.Errorf("--model %s: want none, local, anthropic, openai, xai, google, provider:model-id, a .gguf or a server URL", choice)
 	}
 	if saved != "" && (flagValue != "" || interactive) {
 		os.MkdirAll(filepath.Dir(saved), 0o755)
 		os.WriteFile(saved, []byte(choice+"\n"), 0o644)
 	}
-	return spec, pasted, nil
+	return spec, pasted, how, nil
 }
 
 // hostedChoice is the model offered for a provider's key.

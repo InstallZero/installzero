@@ -317,25 +317,35 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	interactive := stdin == io.Reader(os.Stdin) && ui.IsConsoleInput(os.Stdin)
 	var fixer *agentinstall.Fixer
 	fixSpec := ""
+	// The model this run starts with, kept in the install record and the
+	// report from the start, so a run that stops halfway still says which.
+	sel := track.ModelChoice{At: time.Now(), Mode: "deterministic"}
 	if *agentSpec != "" {
+		sel.Mode, sel.Model, sel.How = "agent", *agentSpec, "--agent"
 		if err := ensureKey(ctx, *agentSpec, "", interactive, in, stdout); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 	} else {
 		var pasted string
-		if fixSpec, pasted, err = chooseModel(*modelFlag, interactive, in, stdout, term); err != nil {
+		if fixSpec, pasted, sel.How, err = chooseModel(*modelFlag, interactive, in, stdout, term); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
+		sel.Model = fixSpec
 		if fixSpec != "" {
 			if err := ensureKey(ctx, fixSpec, pasted, interactive, in, stdout); err != nil {
 				fmt.Fprintf(stdout, "warning: %v; continuing without a model.\n", err)
+				sel.Note = err.Error() + "; ran without a model"
 				fixSpec = ""
 			}
 		}
+		if fixSpec == "" && sel.Note == "" {
+			fmt.Fprintf(stdout, "No model (%s): failures the catalog cannot fix stop their step; --model changes it.\n", sel.How)
+		}
 		if fixSpec != "" {
-			fmt.Fprintf(stdout, "Failures the catalog cannot fix go to %s.\n", fixSpec)
+			sel.Mode = "fixer"
+			fmt.Fprintf(stdout, "Failures the catalog cannot fix go to %s (%s).\n", fixSpec, sel.How)
 			var stopModel func()
 			defer func() {
 				if stopModel != nil {
@@ -417,8 +427,12 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 					rec.Record.Lock = lock
 				}
 				rec.Record.Ports = chosen
+				sel.Run = rec.Record.Runs
+				rec.Record.Models = append(rec.Record.Models, sel)
 				if fetched != "" && tgt == "local" {
 					rec.Record.Checkout, rec.Record.Home = fetched, fetchedHome
+				}
+				if rec.Record.Checkout != "" || rec.Record.Runs > 1 {
 					err = rec.Store.Save(rec.Record)
 				}
 				o.Tracker = stepTracker{rec}
@@ -430,6 +444,11 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	done, started := 0, time.Now()
+	mode := sel.Mode
+	writeInstallReport(*reportPath, installReport{
+		Mode: mode, Name: name, Target: tgt, Dir: o.Dir, Machine: o.Machine, Started: started,
+		Selected: &sel, InProgress: true,
+	})
 	// The interactive display needs a terminal to draw on and a keyboard to
 	// answer its questions from.
 	var sess *tui.Session
@@ -531,7 +550,6 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	mode := "deterministic"
 	var rep runner.Report
 	var agentRes *agentinstall.Result
 	transcript := ""
@@ -552,7 +570,6 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	}
 	switch {
 	case *agentSpec != "":
-		mode = "agent"
 		session, stopModel, err := startAgentModel(ctx, *agentSpec, stdout)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -572,7 +589,6 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		asked += agentRes.Asked
 		rep = runner.Report{Name: name, Dir: o.Dir, Started: started, Finished: time.Now(), OK: agentRes.OK, Steps: agentRes.Steps}
 	case fixer != nil:
-		mode = "fixer"
 		startTUI()
 		model.Trail = stdout
 		fixer.Options, fixer.Plan, fixer.Attempts = model, plan, 3
@@ -587,7 +603,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	ir := installReport{
 		Mode: mode, Name: name, Target: tgt, Dir: o.Dir, Machine: o.Machine, Started: started,
 		Seconds: time.Since(started).Seconds(), OK: rep.OK, Steps: rep.Steps,
-		Blocks: blocks, ApprovalPrompts: asked, Fixes: fixes, Agent: agentRes, Transcript: transcript,
+		Blocks: blocks, ApprovalPrompts: asked, Fixes: fixes, Agent: agentRes, Transcript: transcript, Selected: &sel,
 	}
 	switch {
 	case agentRes != nil:
